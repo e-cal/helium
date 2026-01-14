@@ -1,0 +1,131 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -15957,6 +15957,9 @@
+         <message name="IDS_ZOOM_WINDOW_MAC"
+                  desc="The Mac menu item for zoom (maximize) in the window menu."
+                  meaning="Mac Menubar: The Mac menu item for zoom (maximize) in the window menu.">
+           Zoom
+         </message>
++        <message name="IDS_HELIUM_ALWAYS_ON_TOP_MAC" desc="The Mac menu item to keep the current window above other apps.">
++          Always on Top
++        </message>
+         <message name="IDS_NEXT_TAB_MAC" desc="The Mac menu item for next tab in the window menu.">
+           Select Next Tab
+         </message>
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -334,6 +334,10 @@ NSMenuItem* BuildWindowMenu(NSApplication* nsapp,
+               Item(IDS_ZOOM_WINDOW_MAC)
+                   .tag(IDC_MAXIMIZE_WINDOW)
+                   .action(@selector(performZoom:)),
++              Item(IDS_HELIUM_ALWAYS_ON_TOP_MAC)
++                  .target(app_delegate)
++                  .action(@selector(toggleAlwaysOnTop:))
++                  .remove_if(is_pwa),
+               Item().is_separator(),
+               Item(IDS_SHOW_AS_TAB)
+                   .command_id(IDC_SHOW_AS_TAB)
+                   .remove_if(is_pwa),
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -4,6 +4,7 @@
+ 
+ #import "chrome/browser/app_controller_mac.h"
+ 
+ #include <AppKit/AppKit.h>
++#import <objc/runtime.h>
+ #include <dispatch/dispatch.h>
+ #include <stddef.h>
+ 
+@@ -139,6 +140,8 @@ namespace {
+ // because otherwise the SessionService will try to restore sessions when we
+ // make a new window while there are no other active windows.
+ bool g_is_opening_new_window = false;
++
++const void* kHeliumAlwaysOnTopStateKey = &kHeliumAlwaysOnTopStateKey;
+ 
+ // Stores the pending web auth requests (typically while the profile is being
+ // loaded) until they are passed to the AuthSessionRequest class.
+ NSMutableDictionary<NSUUID*, ASWebAuthenticationSessionRequest*>*
+@@ -1406,6 +1409,25 @@ - (BOOL)canOpenNewBrowser {
+   return [self safeProfileForNewWindows:unsafeLastProfile] ? YES : NO;
+ }
++
++- (NSWindow*)heliumAlwaysOnTopTargetWindow {
++  Browser* browser = chrome::FindLastActive();
++  if (!browser) {
++    return nil;
++  }
++
++  return browser->window()->GetNativeWindow().GetNativeNSWindow();
++}
++
++- (BOOL)heliumWindowIsAlwaysOnTop:(NSWindow*)window {
++  return objc_getAssociatedObject(window, kHeliumAlwaysOnTopStateKey) != nil;
++}
++
++- (void)updateAlwaysOnTopMenuItem:(NSMenuItem*)item {
++  NSWindow* window = [self heliumAlwaysOnTopTargetWindow];
++  item.state = (window && [self heliumWindowIsAlwaysOnTop:window])
++                   ? NSControlStateValueOn
++                   : NSControlStateValueOff;
++}
+ 
+ // Validates menu items in the dock (always) and in the menu bar (if there is no
+ // browser).
+ - (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+@@ -1497,6 +1519,12 @@ - (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+   } else if (action == @selector(toggleConfirmToQuit:)) {
+     [self updateConfirmToQuitPrefMenuItem:static_cast<NSMenuItem*>(item)];
+     enable = [self shouldEnableConfirmToQuitPrefMenuItem];
++  } else if (action == @selector(toggleAlwaysOnTop:)) {
++    NSMenuItem* menu_item = base::apple::ObjCCast<NSMenuItem>(item);
++    if (menu_item) {
++      [self updateAlwaysOnTopMenuItem:menu_item];
++    }
++    enable = [self heliumAlwaysOnTopTargetWindow] != nil;
+   }
+   return enable;
+ }
+@@ -1951,6 +1979,33 @@ - (IBAction)toggleConfirmToQuit:(id)sender {
+     item.enabled = [self validateUserInterfaceItem:item];
+     [confirmToQuitPrefMenuItem setSubmenu:subMenu];
+   }
+ }
++
++- (IBAction)toggleAlwaysOnTop:(id)sender {
++  NSWindow* window = [self heliumAlwaysOnTopTargetWindow];
++  if (!window) {
++    return;
++  }
++
++  NSDictionary* state = objc_getAssociatedObject(window, kHeliumAlwaysOnTopStateKey);
++  if (state) {
++    NSNumber* original_level = state[@"level"];
++    NSNumber* original_hides = state[@"hidesOnDeactivate"];
++    if (original_level) {
++      window.level = original_level.integerValue;
++    }
++    if (original_hides) {
++      window.hidesOnDeactivate = original_hides.boolValue;
++    }
++
++    objc_setAssociatedObject(window, kHeliumAlwaysOnTopStateKey, nil,
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  } else {
++    NSDictionary* new_state = @{
++      @"level" : @(window.level),
++      @"hidesOnDeactivate" : @(window.hidesOnDeactivate),
++    };
++    objc_setAssociatedObject(window, kHeliumAlwaysOnTopStateKey, new_state,
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++
++    window.level = NSFloatingWindowLevel;
++    window.hidesOnDeactivate = NO;
++  }
++
++  NSMenuItem* item = base::apple::ObjCCast<NSMenuItem>(sender);
++  if (item) {
++    [self updateAlwaysOnTopMenuItem:item];
++  }
++}
